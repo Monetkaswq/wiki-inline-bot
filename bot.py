@@ -3,6 +3,7 @@ import hashlib
 import html
 import logging
 import os
+import re
 from urllib.parse import quote
 
 import aiohttp
@@ -22,6 +23,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 WIKI_API_URL = "https://ru.wikipedia.org/w/api.php"
 WIKI_SUMMARY_URL = "https://ru.wikipedia.org/api/rest_v1/page/summary/{title}"
+WIKTIONARY_API_URL = "https://ru.wiktionary.org/w/api.php"
 USER_AGENT = "WikiInlineTelegramBot/1.0 (https://t.me/)"
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=6)
 
@@ -43,7 +45,7 @@ def get_session() -> aiohttp.ClientSession:
 
 
 async def search_titles(session: aiohttp.ClientSession, query: str, limit: int = 5) -> list[str]:
-    """Ищет заголовки статей через opensearch, а при пустом результате — через полнотекстовый поиск."""
+    """Ищет заголовки статей в Википедии через opensearch, затем по заголовкам (intitle)."""
     params = {
         "action": "opensearch",
         "search": query,
@@ -58,19 +60,127 @@ async def search_titles(session: aiohttp.ClientSession, query: str, limit: int =
             if titles:
                 return titles
 
-    # Фолбэк на полнотекстовый поиск (помогает при опечатках и неточных запросах)
-    fallback_params = {
+    # Поиск по заголовкам статей (не по случайным упоминаниям в тексте)
+    intitle_params = {
         "action": "query",
         "list": "search",
-        "srsearch": query,
+        "srsearch": f"intitle:{query}",
         "srlimit": limit,
         "format": "json",
     }
-    async with session.get(WIKI_API_URL, params=fallback_params) as resp:
+    async with session.get(WIKI_API_URL, params=intitle_params) as resp:
         if resp.status != 200:
             return []
         data = await resp.json()
         return [item["title"] for item in data.get("query", {}).get("search", [])]
+
+
+def parse_wiktionary_meanings(extract: str) -> str | None:
+    """Извлекает секцию 'Значение' из текста статьи Викисловаря."""
+    lines = extract.splitlines()
+    in_meaning = False
+    meanings: list[str] = []
+
+    stop_headers = {
+        "Синонимы",
+        "Антонимы",
+        "Гиперонимы",
+        "Гипонимы",
+        "Холонимы",
+        "Меронимы",
+        "Родственные слова",
+        "Этимология",
+        "Фразеологизмы и устойчивые сочетания",
+        "Перевод",
+        "Библиография",
+        "Примечания",
+        "Семантические свойства",
+    }
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if line == "Значение":
+            in_meaning = True
+            continue
+        if in_meaning:
+            if line in stop_headers:
+                break
+            if not line:
+                continue
+            # Убираем заглушку отсутствующего примера
+            line = re.sub(r"\s*◆\s*Отсутствует пример употребления.*", "", line).strip()
+            # Убираем маркер примера, если он пустой
+            line = re.sub(r"\s*◆\s*$", "", line).strip()
+            if line and line != "?":
+                meanings.append(line)
+
+    if not meanings:
+        return None
+    if len(meanings) == 1:
+        return meanings[0]
+    return "\n".join(f"{idx}. {m}" for idx, m in enumerate(meanings[:5], start=1))
+
+
+async def search_wiktionary(session: aiohttp.ClientSession, query: str, limit: int = 3) -> list[dict]:
+    """Ищет определения слова в русском Викисловаре."""
+    try:
+        async with session.get(
+            WIKTIONARY_API_URL,
+            params={
+                "action": "opensearch",
+                "search": query.lower(),
+                "limit": limit,
+                "namespace": 0,
+                "format": "json",
+            },
+        ) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json()
+            titles = data[1] if len(data) > 1 else []
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return []
+
+    if not titles:
+        return []
+
+    try:
+        async with session.get(
+            WIKTIONARY_API_URL,
+            params={
+                "action": "query",
+                "titles": "|".join(titles),
+                "prop": "extracts",
+                "explaintext": 1,
+                "exsectionformat": "plain",
+                "format": "json",
+            },
+        ) as resp:
+            if resp.status != 200:
+                return []
+            data = await resp.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return []
+
+    pages = data.get("query", {}).get("pages", {})
+    results: list[dict] = []
+    for pid, page in pages.items():
+        if str(pid).startswith("-"):
+            continue
+        title = page.get("title", "")
+        extract = page.get("extract", "")
+        meaning = parse_wiktionary_meanings(extract)
+        if meaning:
+            results.append(
+                {
+                    "title": f"{title} (Викисловарь)",
+                    "extract": meaning,
+                    "url": f"https://ru.wiktionary.org/wiki/{quote(title.replace(' ', '_'), safe='')}",
+                    "thumbnail": None,
+                    "source": "Викисловарь",
+                }
+            )
+    return results
 
 
 async def fetch_summary(session: aiohttp.ClientSession, title: str) -> dict | None:
@@ -98,26 +208,36 @@ async def fetch_summary(session: aiohttp.ClientSession, title: str) -> dict | No
 
 
 async def search_wikipedia(query: str, limit: int = 5) -> list[dict]:
-    """Ищет статьи в русской Википедии и возвращает их краткие описания."""
+    """Ищет статьи в русской Википедии и значения слов в Викисловаре."""
     session = get_session()
     try:
-        titles = await search_titles(session, query, limit=limit)
+        titles, wikt_results = await asyncio.gather(
+            search_titles(session, query, limit=limit),
+            search_wiktionary(session, query, limit=3),
+        )
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        logger.warning("Ошибка поиска в Википедии: %s", exc)
+        logger.warning("Ошибка поиска: %s", exc)
         return []
 
-    if not titles:
-        return []
+    wiki_results: list[dict] = []
+    if titles:
+        summaries = await asyncio.gather(
+            *(fetch_summary(session, title) for title in titles),
+            return_exceptions=True,
+        )
+        wiki_results = [
+            item for item in summaries
+            if isinstance(item, dict) and item.get("extract")
+        ]
 
-    summaries = await asyncio.gather(
-        *(fetch_summary(session, title) for title in titles),
-        return_exceptions=True,
-    )
-
-    return [
-        item for item in summaries
-        if isinstance(item, dict) and item.get("extract")
-    ]
+    # Если в Википедии нет точного совпадения заголовка, поднимаем Викисловарь наверх
+    q_lower = query.lower()
+    has_exact_wiki = any(item["title"].lower() == q_lower for item in wiki_results)
+    if has_exact_wiki:
+        combined = wiki_results[:3] + wikt_results[:2]
+    else:
+        combined = wikt_results[:2] + wiki_results[:3]
+    return combined[:limit]
 
 
 @dp.message(CommandStart())
@@ -175,7 +295,9 @@ async def inline_wiki_search(inline_query: InlineQuery) -> None:
 
         message_text = f"<b>{html.escape(title)}</b>\n\n{html.escape(short_extract)}"
         if url:
-            message_text += f'\n\n<a href="{html.escape(url)}">Читать в Википедии</a>'
+            source_name = article.get("source", "Википедии")
+            link_label = "Читать в Викисловаре" if source_name == "Викисловарь" else "Читать в Википедии"
+            message_text += f'\n\n<a href="{html.escape(url)}">{link_label}</a>'
 
         article_id = hashlib.md5(title.encode("utf-8")).hexdigest()[:16]
         results.append(
