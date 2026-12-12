@@ -336,11 +336,33 @@ async def start_health_server() -> web.AppRunner:
     return runner
 
 
+async def start_self_ping() -> asyncio.Task | None:
+    """Раз в 10 минут пингует внешний URL Render, чтобы снизить риск засыпания."""
+    external_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not external_url:
+        return None
+
+    async def _ping_loop() -> None:
+        health_url = f"{external_url}/health"
+        session = get_session()
+        while True:
+            await asyncio.sleep(600)
+            try:
+                async with session.get(health_url) as resp:
+                    logger.info("Self-ping %s -> %s", health_url, resp.status)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                logger.warning("Ошибка self-ping: %s", exc)
+
+    logger.info("Включён self-ping для %s", external_url)
+    return asyncio.create_task(_ping_loop())
+
+
 async def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN. Укажите его в файле .env")
 
     runner = await start_health_server()
+    ping_task = await start_self_ping()
     bot = Bot(token=BOT_TOKEN)
     try:
         me = await bot.get_me()
@@ -351,6 +373,8 @@ async def main() -> None:
             )
         await dp.start_polling(bot)
     finally:
+        if ping_task:
+            ping_task.cancel()
         await runner.cleanup()
         if http_session and not http_session.closed:
             await http_session.close()
